@@ -6,6 +6,8 @@ import io
 import re
 from pathlib import Path
 
+import ma_view
+
 st.set_page_config(page_title="Inventory Sales Analysis", layout="wide", page_icon="📦")
 
 # ── Rham Equipment brand colors ───────────────────────────────────────────────
@@ -92,6 +94,25 @@ CATEGORY_SCHEMES = {
         "deposit_cat": None,    # deposits stay in Capital, as the Group List says
         "sales_extra": {"CAP": 1, "REP/CAP": 1},
     },
+    "Management accounts": {
+        # Sylvie's management-account headings; classified by group code and item, not a Group List
+        "group_list": "Group List.xlsx",
+        "labels": {1: "Capital Equipment", 2: "Capital Refurbishment", 3: "Spares – Critical",
+                   4: "Spares – Maintenance", 5: "Spares – General", 6: "Repairs", 7: "Labour"},
+        "order": [1, 2, 3, 4, 5, 6, 7],
+        "presets": {
+            1: {"label": "Capital Equipment",    "threshold": 55, "emoji": "🏗️", "tab": "🏗️ Capital Equipment"},
+            2: {"label": "Capital Refurbishment", "threshold": 55, "emoji": "🔁", "tab": "🔁 Capital Refurb"},
+            3: {"label": "Spares – Critical",    "threshold": 35, "emoji": "🔩", "tab": "🔩 Spares – Critical"},
+            4: {"label": "Spares – Maintenance", "threshold": 20, "emoji": "🛠️", "tab": "🛠️ Spares – Maintenance"},
+            5: {"label": "Spares – General",     "threshold": 35, "emoji": "📦", "tab": "📦 Spares – General"},
+            6: {"label": "Repairs",              "threshold": 35, "emoji": "🔧", "tab": "🔧 Repairs"},
+            7: {"label": "Labour",               "threshold": 20, "emoji": "👷", "tab": "👷 Labour"},
+        },
+        "deposit_cat": None,    # deposits sit in Capital Equipment, as in the accounts
+        "sales_extra": {"CAP": 1, "REP/CAP": 2},
+        "classifier": True,
+    },
 }
 
 
@@ -111,6 +132,9 @@ def use_category_scheme(name):
 
 
 use_category_scheme("8 categories")
+# Sylvie's spares (Critical / Maintenance / General) and labour (Contracts / Support) classes
+MA_SPARES, MA_LABOUR = ma_view.load_mapping()
+MA_LABOUR_GROUPS = ("TEC-LAB",)
 
 
 def fmt_zar(value):
@@ -149,6 +173,9 @@ def load_group_list():
 
     cats = [_cat(t) if _cat(t) is not None else _cat(g) for t, g in zip(df["Type"], df["Group_Category"])]
     df["Group_Category"] = [c if c is not None else "N/A" for c in cats]
+    if CATEGORY_SCHEMES[CATEGORY_SCHEME].get("classifier"):
+        # Management-account headings come from group codes (item rules refine spares later)
+        df["Group_Category"] = df["Group"].map(ma_view.group_default)
     return df.reset_index(drop=True)
 
 
@@ -323,6 +350,7 @@ def parse_sales_file(file_bytes: bytes, filename: str) -> pd.DataFrame:
 
     df = pd.DataFrame(records)
     df = df.dropna(subset=["Amount"])
+    df["Period From"], df["Period To"] = ma_view.report_period(raw)
     df["Year"] = df["Date"].dt.year
     if fallback_year:
         df["Year"] = df["Year"].fillna(fallback_year)
@@ -348,6 +376,8 @@ def merge_group_list(df: pd.DataFrame, group_list: pd.DataFrame) -> pd.DataFrame
                             | merged["Item Code"].astype(str).str.strip().str.upper().eq("DEP"))
     if DEPOSIT_CAT is not None:
         merged.loc[merged["Is_Deposit"], "Group_Category"] = DEPOSIT_CAT
+    if CATEGORY_SCHEMES[CATEGORY_SCHEME].get("classifier"):
+        merged = ma_view.classify(merged, MA_SPARES, MA_LABOUR, MA_LABOUR_GROUPS, merged["Is_Deposit"])
     return merged
 
 
@@ -566,6 +596,30 @@ with st.sidebar:
     )
     use_category_scheme(category_scheme)
     st.markdown("---")
+    if CATEGORY_SCHEMES[CATEGORY_SCHEME].get("classifier"):
+        sylvie_files = st.file_uploader(
+            "Sylvie's monthly category reports (optional)", type=["xlsx"], accept_multiple_files=True,
+            key="sylvie_reports",
+            help="Her SPARES and TEC Inventory Sales Analysis reports. Their Critical / Maintenance / General "
+                 "and Contracts / Support splits are used straight away.",
+        )
+        ma_spares_rows, ma_labour_rows = ma_view.mapping_rows()
+        if sylvie_files:
+            new_sp, new_lab = ma_view.learn_from_reports((f.name, f.getvalue()) for f in sylvie_files)
+            ma_spares_rows = ma_view.merge_rows(ma_spares_rows, new_sp, "Item Code")
+            ma_labour_rows = ma_view.merge_rows(ma_labour_rows, new_lab, "Customer")
+            st.caption(f"Learned {len(new_sp)} spares lines and {len(new_lab)} labour customers.")
+            st.download_button(
+                "⬇️ Download updated Sylvie Mapping",
+                data=ma_view.mapping_bytes(ma_spares_rows, ma_labour_rows),
+                file_name="Sylvie Mapping.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
+                help="Send this file to have the new classifications saved for everyone.",
+            )
+        MA_SPARES = {str(r["Item Code"]).strip(): r["Class"] for r in ma_spares_rows}
+        MA_LABOUR = {str(r["Customer"]).strip(): r["Line"] for r in ma_labour_rows}
+        st.markdown("---")
 
     uploaded_files = st.file_uploader(
         "Upload Inventory Sales Files (.xls / .xlsx)",
@@ -699,6 +753,8 @@ if df is None or len(df) == 0:
 
 # Tabs follow the active category view: one target tab per category, plus Deposits
 _tab_labels = ["📊 Overview", "🔎 GP Breakdown", "💲 2027 Pricing"]
+if CATEGORY_SCHEMES[CATEGORY_SCHEME].get("classifier"):
+    _tab_labels.insert(2, "📒 Management Accounts")
 for _c in CATEGORY_ORDER:
     if _c in CATEGORY_PRESETS:
         _tab_labels.append(CATEGORY_PRESETS[_c]["tab"])
@@ -717,6 +773,7 @@ tab3, tab2, tab4, tab5, tab6, tab7, tab8, tab_items = (_tabs[k] for k in (
     "📅 By Year", "📋 Raw Data", "➖ Negative Amounts", "🏷️ Item Price Check"))
 cat_tabs = {c: _tabs[CATEGORY_PRESETS[c]["tab"]] for c in CATEGORY_ORDER if c in CATEGORY_PRESETS}
 tab_price = _tabs["💲 2027 Pricing"]
+tab_ma = _tabs.get("📒 Management Accounts")
 
 # ─── Tab 1: Overview ──────────────────────────────────────────────────────────
 with tab1:
@@ -1043,6 +1100,168 @@ with tab_gp:
                                            "Quantity", "Amount", "Cost", "Gross Profit", "Gross Profit %"]]
     big = big.assign(**{"Share of Total GP %": big["Gross Profit"] / bd_gp * 100 if bd_gp else 0})
     st.dataframe(big, use_container_width=True, hide_index=True)
+
+# ─── Management Accounts: Sylvie's statement layout with GP per line ─────────
+if tab_ma is not None:
+    with tab_ma:
+        st.subheader("Management Accounts View")
+        st.caption("Sales and GP per heading and line, laid out like Sylvie's monthly management accounts. "
+                   "Credit notes and deposit reversals are included, as they are in the accounts, so the "
+                   "\"Exclude negative Gross Profit\" filter doesn't apply here. GP per line is extra — the "
+                   "accounts only show GP for the business as a whole.")
+        if exclude_deposits:
+            st.warning("**Exclude deposits** is on, so deposits are missing from Capital Equipment and the "
+                       "figures won't match the accounts.")
+        ma_df = df_with_negatives
+
+        stmt = ma_df.groupby(["Group_Category", "MA Line"]).agg(
+            Sales=("Amount", "sum"), Cost=("Cost", "sum"), GP=("Gross Profit", "sum")).reset_index()
+        order = ma_view.statement_order()
+        rows = []
+        for cid in [c for c in CATEGORY_ORDER if c in CATEGORY_PRESETS]:
+            part = stmt[stmt["Group_Category"] == cid]
+            if part.empty:
+                continue
+            tgt = CATEGORY_PRESETS[cid]["threshold"]
+            s, g = part["Sales"].sum(), part["GP"].sum()
+            rows.append({"Heading": CATEGORY_LABELS[cid], "Line": "", "Sales": s, "Cost": part["Cost"].sum(),
+                         "GP": g, "GP %": g / s * 100 if abs(s) >= 1 else None, "Target": tgt, "_head": True})
+            known = [ln for c2, _, ln in order if c2 == cid]
+            lines = known + sorted(set(part["MA Line"]) - set(known))
+            for ln in lines:
+                p = part[part["MA Line"] == ln]
+                if p.empty:
+                    continue
+                ls, lg = p["Sales"].sum(), p["GP"].sum()
+                rows.append({"Heading": "", "Line": ln, "Sales": ls, "Cost": p["Cost"].sum(), "GP": lg,
+                             "GP %": lg / ls * 100 if abs(ls) >= 1 else None, "Target": tgt, "_head": False})
+        st_tot_s, st_tot_g = ma_df["Amount"].sum(), ma_df["Gross Profit"].sum()
+        rows.append({"Heading": "TOTAL", "Line": "", "Sales": st_tot_s, "Cost": ma_df["Cost"].sum(),
+                     "GP": st_tot_g, "GP %": st_tot_g / st_tot_s * 100 if st_tot_s else None,
+                     "Target": None, "_head": True})
+        stmt_df = pd.DataFrame(rows)
+
+        heads = stmt_df[stmt_df["_head"] & (stmt_df["Heading"] != "TOTAL")]
+        below = heads[heads["GP %"] < heads["Target"]]
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Sales", f"R {st_tot_s / 1e6:,.1f}M")
+        c2.metric("Gross Profit", f"R {st_tot_g / 1e6:,.1f}M")
+        c3.metric("GP %", fmt_pct(st_tot_g / st_tot_s * 100) if st_tot_s else "—")
+        c4.metric("Headings Below Target", f"{len(below)} of {len(heads)}")
+
+        fig_ma = go.Figure()
+        fig_ma.add_bar(x=heads["Heading"], y=heads["GP %"], name="Achieved GP %",
+                       marker_color=["#1e8e3e" if a >= t else "#d93025" for a, t in zip(heads["GP %"], heads["Target"])],
+                       text=[f"{v:.1f}%" for v in heads["GP %"]], textposition="outside")
+        fig_ma.add_scatter(x=heads["Heading"], y=heads["Target"], mode="markers", name="Target",
+                           marker={"symbol": "line-ew-open", "size": 40, "line": {"width": 3, "color": NAVY}})
+        fig_ma.update_layout(title="GP % by Management Accounts Heading — green met target, red missed",
+                             yaxis={"title": "GP %", "range": [min(0, heads["GP %"].min() * 1.15),
+                                                          max(heads["GP %"].max(), heads["Target"].max()) * 1.15]},
+                             legend={"orientation": "h", "y": -0.2})
+        st.plotly_chart(fig_ma, use_container_width=True)
+
+        disp = stmt_df.drop(columns="_head").copy()
+        for col in ("Sales", "Cost", "GP"):
+            disp[col] = disp[col].apply(fmt_zar)
+        disp["GP %"] = disp["GP %"].apply(lambda v: fmt_pct(v) if pd.notna(v) else "—")
+        disp["Target"] = disp["Target"].apply(lambda v: f"{v:.0f}%" if pd.notna(v) else "")
+
+        def _stmt_style(row):
+            src = stmt_df.loc[row.name]
+            base = "font-weight:bold; background-color:#e8eef5" if src["_head"] else ""
+            out = [base] * len(row)
+            if pd.notna(src["GP %"]) and pd.notna(src["Target"]):
+                colour = "#1e8e3e" if src["GP %"] >= src["Target"] else "#d93025"
+                out[list(row.index).index("GP %")] = base + f"; color:{colour}"
+            return out
+
+        st.dataframe(disp.style.apply(_stmt_style, axis=1), use_container_width=True, hide_index=True,
+                     height=min(38 * (len(disp) + 1), 700))
+        st.download_button(
+            "⬇️ Download management accounts statement",
+            data=to_excel_bytes(stmt_df.drop(columns="_head")),
+            file_name="Management Accounts View.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+        if "Spares Class Source" in ma_df.columns:
+            sp_lines = ma_df[ma_df["Spares Class Source"] != ""]
+            if len(sp_lines):
+                share = sp_lines.loc[sp_lines["Spares Class Source"] == "Sylvie", "Amount"].sum() / sp_lines["Amount"].sum()
+                st.caption(f"Spares split: {share:.0%} of spares sales use Sylvie's own Critical / Maintenance / "
+                           "General classes; the rest use keyword rules. Upload her SPARES report in the sidebar "
+                           "to classify more items.")
+
+        # ── Reconciliation against the management accounts workbook ──────────
+        st.markdown("---")
+        st.markdown("### Reconcile with the Management Accounts")
+        ma_file = st.file_uploader("Upload Sylvie's Management Accounts workbook (.xlsx)", type=["xlsx"],
+                                   key="ma_workbook")
+        if ma_file is None:
+            st.info("Upload the monthly Management Accounts workbook to compare her sales per line with the dashboard.")
+        else:
+            try:
+                ma_lines = ma_view.parse_ma_workbook(ma_file.getvalue())
+            except Exception as e:
+                ma_lines = None
+                st.error(f"Could not read the management accounts: {e}")
+            if ma_lines is not None and not ma_lines.empty:
+                months = sorted(ma_lines["Month"].unique())
+                if "Period From" in ma_df.columns and ma_df["Period From"].notna().any():
+                    p_from, p_to = ma_df["Period From"].min(), ma_df["Period To"].max()
+                else:
+                    p_from, p_to = ma_df["Date"].min(), ma_df["Date"].max()
+                default_m = [m for m in months if pd.notna(p_from) and pd.notna(p_to)
+                             and pd.Timestamp(p_from.year, p_from.month, 1) <= m <= pd.Timestamp(p_to.year, p_to.month, 1)]
+                sel_m = st.multiselect("Months to compare", months, default=default_m or months[-1:],
+                                       format_func=lambda m: pd.Timestamp(m).strftime("%b %Y"), key="ma_months")
+                acc = ma_lines[ma_lines["Month"].isin(sel_m)].groupby(["Section", "Line"])["Sales"].sum()
+                dash = ma_df.assign(Section=ma_df["Group_Category"].map(ma_view.SECTION_FOR_CAT)) \
+                    .groupby(["Section", "MA Line"])["Amount"].sum()
+                keys = [(sec, ln) for _, sec, ln in order]
+                keys += [k for k in acc.index if k not in keys]
+                keys += [k for k in dash.index if k not in keys]
+                rec = pd.DataFrame([{"Section": s, "Line": ln, "Accounts": acc.get((s, ln), 0.0),
+                                     "Dashboard": dash.get((s, ln), 0.0)} for s, ln in keys])
+                rec = rec[(rec["Accounts"].abs() > 0.5) | (rec["Dashboard"].abs() > 0.5)]
+                rec["Difference"] = rec["Dashboard"] - rec["Accounts"]
+
+                a_tot, d_tot = rec["Accounts"].sum(), rec["Dashboard"].sum()
+                c1, c2, c3 = st.columns(3)
+                c1.metric("Accounts Sales", f"R {a_tot / 1e6:,.2f}M")
+                c2.metric("Dashboard Sales", f"R {d_tot / 1e6:,.2f}M")
+                c3.metric("Difference", f"R {(d_tot - a_tot) / 1e6:,.2f}M",
+                          f"{(d_tot - a_tot) / a_tot * 100:+.2f}%" if a_tot else "", delta_color="off")
+
+                sec_tot = rec.groupby("Section", sort=False)[["Accounts", "Dashboard", "Difference"]].sum().reset_index()
+                sec_tot["Line"] = "Section total"
+                rec_disp = pd.concat([rec, sec_tot], ignore_index=True)
+                rec_disp["_order"] = rec_disp["Section"].map({s: i for i, s in enumerate(dict.fromkeys(rec["Section"]))})
+                rec_disp["_sub"] = rec_disp["Line"].eq("Section total")
+                rec_disp = rec_disp.sort_values(["_order", "_sub"], kind="stable").drop(columns=["_order"]).reset_index(drop=True)
+                flags = rec_disp["Difference"].abs() > 50_000
+                subs = rec_disp["_sub"]
+                show = rec_disp.drop(columns="_sub").copy()
+                for col in ("Accounts", "Dashboard", "Difference"):
+                    show[col] = show[col].apply(fmt_zar)
+                st.dataframe(
+                    show.style.apply(lambda r: [("font-weight:bold; background-color:#e8eef5" if subs[r.name] else "")
+                                                + ("; color:#d93025" if flags[r.name] and c == "Difference" else "")
+                                                for c in r.index], axis=1),
+                    use_container_width=True, hide_index=True, height=min(38 * (len(show) + 1), 700))
+                st.caption(
+                    "Differences over R50 000 are in red. Usual reasons: **(1)** the dashboard file covers different "
+                    "months from those chosen — a single multi-month export can't be split by month, so upload one "
+                    "export per month to compare months; **(2)** Sylvie's manual allocations, e.g. a deposit reversal "
+                    "moved from Capital Equipment to Refurbishment; **(3)** Other Sales (canteen, management fees) "
+                    "aren't in inventory sales; **(4)** spares she classes differently — upload her SPARES report "
+                    "in the sidebar.")
+                st.download_button(
+                    "⬇️ Download reconciliation",
+                    data=to_excel_bytes(rec_disp.drop(columns="_sub")),
+                    file_name="Management Accounts Reconciliation.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
 
 # ─── 2027 Pricing: biggest sellers per category and the price needed to hit target ──
 with tab_price:
@@ -1967,6 +2186,10 @@ with tab_items:
         gl = load_group_list()[["Group", "Group_Category"]].copy()
         item_df = item_df.merge(gl, on="Group", how="left")
         item_df["Group_Category"] = item_df["Group_Category"].fillna("N/A")
+        if CATEGORY_SCHEMES[CATEGORY_SCHEME].get("classifier"):
+            item_df = ma_view.classify(item_df.assign(**{"Item Description": item_df["Description"],
+                                                         "Customer": ""}),
+                                       MA_SPARES, MA_LABOUR, MA_LABOUR_GROUPS)
 
         # Attach the preset threshold for each item's category
         item_df["Target GP %"] = item_df["Group_Category"].apply(
