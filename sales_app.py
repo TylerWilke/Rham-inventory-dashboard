@@ -1165,6 +1165,10 @@ with tab_price:
         has_cost = items["Avg Unit Cost"] > 0
         items["Price for Target"] = (items["Avg Unit Cost"] / (1 - items["Target GP %"] / 100)).where(has_cost)
         items["Increase Needed %"] = ((items["Price for Target"] / items["Avg Price"] - 1) * 100).clip(lower=0)
+        # Same end price reached in equal yearly steps (compounded) over 1–4 years
+        phase_cols = [f"Per Year · {n}-Yr Plan" for n in (1, 2, 3, 4)]
+        for n, col in zip((1, 2, 3, 4), phase_cols):
+            items[col] = ((1 + items["Increase Needed %"] / 100) ** (1 / n) - 1) * 100
         items["Extra GP at Target"] = ((items["Price for Target"] - items["Avg Price"]).clip(lower=0)
                                        * items["Quantity"]).fillna(0)
         items[f"Extra GP at +{uplift}%"] = items["Sales"] * uplift / 100
@@ -1204,15 +1208,15 @@ with tab_price:
 
         show_cols = ["Item Code", "Item Description", "Group", "Category", "Lines", "Quantity", "Sales",
                      "Share of Sales %", "Cumulative Sales %", "GP %", "Target GP %", "Avg Price",
-                     "Avg Unit Cost", "Price for Target", "Increase Needed %", "Extra GP at Target",
-                     f"Extra GP at +{uplift}%"]
+                     "Avg Unit Cost", "Price for Target", "Increase Needed %", *phase_cols[1:],
+                     "Extra GP at Target", f"Extra GP at +{uplift}%"]
         if pr_cat != "All":
             show_cols.remove("Category")
         disp = top_items[show_cols].copy()
         for col in ("Sales", "Avg Price", "Avg Unit Cost", "Price for Target", "Extra GP at Target",
                     f"Extra GP at +{uplift}%"):
             disp[col] = disp[col].apply(lambda v: fmt_zar(v) if pd.notna(v) else "—")
-        for col in ("Share of Sales %", "Cumulative Sales %", "GP %", "Increase Needed %"):
+        for col in ("Share of Sales %", "Cumulative Sales %", "GP %", "Increase Needed %", *phase_cols[1:]):
             disp[col] = disp[col].apply(lambda v: fmt_pct(v) if pd.notna(v) else "—")
         disp["Target GP %"] = disp["Target GP %"].apply(lambda v: f"{v:.0f}%")
         disp["Quantity"] = disp["Quantity"].apply(fmt_num)
@@ -1224,7 +1228,10 @@ with tab_price:
             column_config={"Item Description": st.column_config.TextColumn(width="medium")},
         )
         st.caption("**Price for Target** = average unit cost ÷ (1 − target GP %). **Extra GP at Target** = the "
-                   "increase per unit × quantity sold, at this period's volumes. Items with no cost show —.")
+                   "increase per unit × quantity sold, at this period's volumes. Items with no cost show —. "
+                   "**Per Year · 2/3/4-Yr Plan** = the same increase every year that reaches the target price after "
+                   "2, 3 or 4 years (compounded; the 1-year plan is Increase Needed %). Assumes unit cost stays the "
+                   "same — if costs rise, the yearly increase needs to be higher.")
 
         sheet = items[show_cols].copy()
         sheet["2027 New Price"] = None
