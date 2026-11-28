@@ -8,6 +8,7 @@ import zipfile
 from pathlib import Path
 
 import ma_view
+import suppliers
 
 st.set_page_config(page_title="Sales Analysis — GP Dashboard", layout="wide", page_icon="📊")
 
@@ -1243,6 +1244,130 @@ with tab_price:
             file_name=f"2027 Pricing - {scope} ({CATEGORY_SCHEME}).xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
+        # ── Suppliers of the below-target items (for supplier letters) ──
+        st.divider()
+        st.markdown("#### 🏭 Who We Buy These Items From")
+        show_sup = st.toggle("Show suppliers for the items below target", value=False, key="pr_show_sup",
+                             help="Uses the items below target in the current selection (category and filters above).")
+        if show_sup:
+            sup_file = st.file_uploader(
+                "Supplier list from Sage (.xlsx / .xls / .csv)", type=["xlsx", "xls", "csv"], key="pr_sup_file",
+                help="Any export with an Item Code column and a Supplier column, e.g. Supplier Purchases by Item, "
+                     "a GRV listing or an item/supplier list. Optional columns: supplier code, date, unit cost, "
+                     "quantity, total.")
+            if sup_file is None:
+                st.info("Upload a supplier list from Sage to see who supplies each item. It needs an **Item Code** "
+                        "column and a **Supplier** column. Date, unit cost, quantity and value columns are used "
+                        "if they're there. If an item has several suppliers, each one is shown.")
+            else:
+                try:
+                    sup = suppliers.parse_supplier_file(sup_file.getvalue(), sup_file.name)
+                except Exception as exc:
+                    sup = None
+                    st.error(f"Couldn't read the supplier list: {exc}")
+                if sup is not None:
+                    below = items[items["Below Target"]].copy()
+                    below["Cost Needed at Current Price"] = (below["Avg Price"]
+                                                             * (1 - below["Target GP %"] / 100)).where(
+                                                                 below["Avg Unit Cost"] > 0)
+                    below["Cost Reduction Needed %"] = ((1 - below["Cost Needed at Current Price"]
+                                                         / below["Avg Unit Cost"]) * 100).clip(lower=0)
+                    below["_key"] = suppliers.normalise_code(below["Item Code"])
+                    linked = below.merge(sup.rename(columns={"Item Code": "_key"}), on="_key", how="left")
+                    found = linked[linked["Supplier"].notna()]
+                    missing_sup = below[~below["_key"].isin(set(sup["Item Code"]))]
+
+                    s1, s2, s3 = st.columns(3)
+                    s1.metric("Items Below Target", f"{len(below):,}".replace(",", " "))
+                    s2.metric("With a Supplier", f"{below['_key'].isin(set(sup['Item Code'])).sum():,}".replace(",", " "))
+                    s3.metric("Suppliers to Contact", f"{found['Supplier'].nunique():,}".replace(",", " "))
+
+                    if found.empty:
+                        st.warning("None of the below-target items are in the supplier list. Check that the item "
+                                   "codes in the list are Sage item codes.")
+                    else:
+                        by_sup = found.groupby("Supplier", as_index=False).agg(
+                            **({"Supplier Code": ("Supplier Code", "first")} if "Supplier Code" in found else {}),
+                            Items=("Item Code", "nunique"),
+                            Sales=("Sales", "sum"),
+                            Cost=("Cost", "sum"),
+                            GP=("GP", "sum"),
+                            **{"Extra GP at Target": ("Extra GP at Target", "sum")},
+                        )
+                        by_sup["GP %"] = by_sup["GP"] / by_sup["Sales"] * 100
+                        by_sup = by_sup.sort_values("Extra GP at Target", ascending=False)
+                        disp_s = by_sup.drop(columns=["GP"]).copy()
+                        disp_s = disp_s.rename(columns={"Items": "Items Below Target",
+                                                        "Sales": "Our Sales of These Items",
+                                                        "Cost": "Our Cost of These Items"})
+                        for col in ("Our Sales of These Items", "Our Cost of These Items", "Extra GP at Target"):
+                            disp_s[col] = disp_s[col].apply(fmt_zar)
+                        disp_s["GP %"] = disp_s["GP %"].apply(fmt_pct)
+                        st.markdown("**Suppliers, ranked by how much GP their below-target items cost us**")
+                        st.dataframe(disp_s, use_container_width=True, hide_index=True,
+                                     height=min(420, 38 + 35 * len(disp_s)))
+
+                        pick = st.selectbox("Items for supplier", by_sup["Supplier"].tolist(), key="pr_sup_pick")
+                        detail_cols = ["Item Code", "Item Description", "Quantity", "Avg Unit Cost",
+                                       "Cost Needed at Current Price", "Cost Reduction Needed %", "Avg Price",
+                                       "GP %", "Target GP %", "Price for Target", "Increase Needed %",
+                                       "Extra GP at Target"]
+                        extra = [c for c in ("Last Purchase", "Last Cost", "Qty Bought", "Value Bought")
+                                 if c in found.columns]
+                        detail = found[found["Supplier"] == pick].sort_values("Extra GP at Target", ascending=False)
+                        disp_d = detail[detail_cols + extra].rename(columns={"Quantity": "Qty Sold"}).copy()
+                        for col in ("Avg Unit Cost", "Cost Needed at Current Price", "Avg Price", "Price for Target",
+                                    "Extra GP at Target", "Last Cost", "Value Bought"):
+                            if col in disp_d:
+                                disp_d[col] = disp_d[col].apply(lambda v: fmt_zar(v) if pd.notna(v) else "—")
+                        for col in ("Cost Reduction Needed %", "GP %", "Increase Needed %"):
+                            disp_d[col] = disp_d[col].apply(lambda v: fmt_pct(v) if pd.notna(v) else "—")
+                        disp_d["Target GP %"] = disp_d["Target GP %"].apply(lambda v: f"{v:.0f}%")
+                        disp_d["Qty Sold"] = disp_d["Qty Sold"].apply(fmt_num)
+                        if "Qty Bought" in disp_d:
+                            disp_d["Qty Bought"] = disp_d["Qty Bought"].apply(lambda v: fmt_num(v) if pd.notna(v) else "—")
+                        if "Last Purchase" in disp_d:
+                            disp_d["Last Purchase"] = pd.to_datetime(disp_d["Last Purchase"]).dt.strftime("%d %b %Y").fillna("—")
+                        st.dataframe(disp_d, use_container_width=True, hide_index=True,
+                                     column_config={"Item Description": st.column_config.TextColumn(width="medium")})
+                        st.caption("**Cost Needed at Current Price** = the unit cost that would give the target GP % "
+                                   "at today's selling price, i.e. what to ask the supplier for. **Cost Reduction "
+                                   "Needed %** = how far the cost would have to come down. The alternative is the "
+                                   "price increase on the right.")
+
+                        # Workbook: summary + one sheet per supplier, ready for letters
+                        letter_cols = ["Item Code", "Item Description", "Quantity", "Avg Unit Cost",
+                                       "Cost Needed at Current Price", "Cost Reduction Needed %", "Avg Price",
+                                       "GP %", "Target GP %", "Price for Target", "Increase Needed %",
+                                       "Extra GP at Target"] + extra
+                        buf = io.BytesIO()
+                        used = set()
+                        with pd.ExcelWriter(buf, engine="openpyxl") as xw:
+                            by_sup.drop(columns=["GP"]).to_excel(xw, sheet_name=suppliers.safe_sheet_name("Summary", used),
+                                                                 index=False)
+                            for name in by_sup["Supplier"]:
+                                part = found[found["Supplier"] == name].sort_values("Extra GP at Target",
+                                                                                    ascending=False)
+                                part[letter_cols].rename(columns={"Quantity": "Qty Sold"}).to_excel(
+                                    xw, sheet_name=suppliers.safe_sheet_name(name, used), index=False)
+                            if not missing_sup.empty:
+                                missing_sup[["Item Code", "Item Description", "Group", "Quantity", "Sales",
+                                             "Extra GP at Target"]].to_excel(
+                                    xw, sheet_name=suppliers.safe_sheet_name("No Supplier Found", used), index=False)
+                        st.download_button(
+                            f"⬇️ Download supplier workbook — {scope} (one sheet per supplier)",
+                            data=buf.getvalue(),
+                            file_name=f"2027 Supplier Review - {scope} ({CATEGORY_SCHEME}).xlsx",
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            key="pr_sup_dl",
+                        )
+
+                    if not missing_sup.empty:
+                        with st.expander(f"{len(missing_sup):,} below-target items not in the supplier list".replace(",", " ")):
+                            st.dataframe(missing_sup[["Item Code", "Item Description", "Group", "Quantity", "Sales"]]
+                                         .assign(Sales=lambda d: d["Sales"].apply(fmt_zar),
+                                                 Quantity=lambda d: d["Quantity"].apply(fmt_num)),
+                                         use_container_width=True, hide_index=True)
 
 # ─── N/A Unclassified: lines with no Group Category ──────────────────────────
 with tab_na:
