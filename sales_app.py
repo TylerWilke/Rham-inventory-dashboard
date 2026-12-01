@@ -9,6 +9,7 @@ from pathlib import Path
 
 import ma_view
 import suppliers
+import customer_pricing
 
 st.set_page_config(page_title="Sales Analysis — GP Dashboard", layout="wide", page_icon="📊")
 
@@ -1146,34 +1147,53 @@ with tab_price:
         pr_src = pr_src[pr_src["Group_Category"] == pr_cat]
     pr_src = pr_src[pr_src["Group_Category"].isin(list(CATEGORY_PRESETS))]
 
-    if pr_src.empty:
-        st.info("No items with a GP target in the current selection.")
-    else:
-        items = pr_src.groupby(["Item Code", "Item Description", "Group", "Group_Category"], as_index=False).agg(
+    # Customers we sell to, biggest first — pick one or more to review their prices
+    pr_cust_opts = pr_src.groupby("Customer")["Amount"].sum().sort_values(ascending=False).index.tolist()
+    pr_custs = st.multiselect(
+        "Customers", pr_cust_opts, key="pr_cust", placeholder="All customers",
+        help="Pick the customers to review. Prices, GP and increases are then worked out on what these "
+             "customers paid. Leave empty for all customers.")
+    if pr_custs:
+        pr_src = pr_src[pr_src["Customer"].isin(pr_custs)]
+
+    phase_cols = [f"Per Year · {n}-Yr Plan" for n in (1, 2, 3, 4)]
+
+    def price_items(src):
+        """One row per item with average price, cost, GP and the price needed for the target GP %."""
+        it = src.groupby(["Item Code", "Item Description", "Group", "Group_Category"], as_index=False).agg(
             Lines=("Amount", "size"),
             Quantity=("Quantity", "sum"),
             Sales=("Amount", "sum"),
             Cost=("Cost", "sum"),
             GP=("Gross Profit", "sum"),
         )
-        items = items[(items["Quantity"] > 0) & (items["Sales"] > 0)]
-        items["Category"]       = items["Group_Category"].map(CATEGORY_LABELS)
-        items["GP %"]           = items["GP"] / items["Sales"] * 100
-        items["Target GP %"]    = items["Group_Category"].map(lambda c: CATEGORY_PRESETS[c]["threshold"])
-        items["Avg Price"]      = items["Sales"] / items["Quantity"]
-        items["Avg Unit Cost"]  = items["Cost"] / items["Quantity"]
+        it = it[(it["Quantity"] > 0) & (it["Sales"] > 0)].copy()
+        it["Category"]       = it["Group_Category"].map(CATEGORY_LABELS)
+        it["GP %"]           = it["GP"] / it["Sales"] * 100
+        it["Target GP %"]    = it["Group_Category"].map(lambda c: CATEGORY_PRESETS[c]["threshold"])
+        it["Avg Price"]      = it["Sales"] / it["Quantity"]
+        it["Avg Unit Cost"]  = it["Cost"] / it["Quantity"]
         # Price that would give exactly the target GP % on the current unit cost
-        has_cost = items["Avg Unit Cost"] > 0
-        items["Price for Target"] = (items["Avg Unit Cost"] / (1 - items["Target GP %"] / 100)).where(has_cost)
-        items["Increase Needed %"] = ((items["Price for Target"] / items["Avg Price"] - 1) * 100).clip(lower=0)
+        has_cost = it["Avg Unit Cost"] > 0
+        it["Price for Target"] = (it["Avg Unit Cost"] / (1 - it["Target GP %"] / 100)).where(has_cost)
+        it["Increase Needed %"] = ((it["Price for Target"] / it["Avg Price"] - 1) * 100).clip(lower=0)
         # Same end price reached in equal yearly steps (compounded) over 1–4 years
-        phase_cols = [f"Per Year · {n}-Yr Plan" for n in (1, 2, 3, 4)]
         for n, col in zip((1, 2, 3, 4), phase_cols):
-            items[col] = ((1 + items["Increase Needed %"] / 100) ** (1 / n) - 1) * 100
-        items["Extra GP at Target"] = ((items["Price for Target"] - items["Avg Price"]).clip(lower=0)
-                                       * items["Quantity"]).fillna(0)
-        items[f"Extra GP at +{uplift}%"] = items["Sales"] * uplift / 100
-        items["Below Target"] = items["GP %"] < items["Target GP %"]
+            it[col] = ((1 + it["Increase Needed %"] / 100) ** (1 / n) - 1) * 100
+        it["Extra GP at Target"] = ((it["Price for Target"] - it["Avg Price"]).clip(lower=0)
+                                    * it["Quantity"]).fillna(0)
+        it[f"Extra GP at +{uplift}%"] = it["Sales"] * uplift / 100
+        it["Below Target"] = it["GP %"] < it["Target GP %"]
+        return it
+
+    if pr_src.empty:
+        st.info("No items with a GP target in the current selection.")
+    else:
+        items = price_items(pr_src)
+        if pr_custs:
+            st.caption(f"Prices below are what **{', '.join(pr_custs[:3])}"
+                       f"{f' and {len(pr_custs) - 3} more' if len(pr_custs) > 3 else ''}** paid. "
+                       "The customer workbook further down works each customer out on their own.")
         if only_below:
             items = items[items["Below Target"]]
 
@@ -1244,6 +1264,53 @@ with tab_price:
             file_name=f"2027 Pricing - {scope} ({CATEGORY_SCHEME}).xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
+
+        # ── Customer price review: one sheet per customer for price-increase letters ──
+        st.divider()
+        st.markdown("#### 👤 Customer Price Review")
+        if not pr_custs:
+            st.info("Pick one or more customers in **Customers** above to get a price review workbook: one "
+                    "sheet per customer, with the items below target first and, underneath, the items where "
+                    "we already achieve the GP target for that customer.")
+        else:
+            cust_rows, cust_parts = [], []
+            for cname in pr_custs:
+                cit = price_items(pr_src[pr_src["Customer"] == cname])
+                if cit.empty:
+                    continue
+                cust_parts.append((cname, cit))
+                c_sales = cit["Sales"].sum()
+                cust_rows.append({
+                    "Customer": cname,
+                    "Items Sold": len(cit),
+                    "Below Target": int(cit["Below Target"].sum()),
+                    "On Target": int((~cit["Below Target"]).sum()),
+                    "Sales": c_sales,
+                    "GP %": cit["GP"].sum() / c_sales * 100 if c_sales else None,
+                    "Extra GP at Target": cit["Extra GP at Target"].sum(),
+                })
+            if not cust_rows:
+                st.info("None of the selected customers bought items with a GP target in this selection.")
+            else:
+                cdisp = pd.DataFrame(cust_rows)
+                for col in ("Sales", "Extra GP at Target"):
+                    cdisp[col] = cdisp[col].apply(fmt_zar)
+                cdisp["GP %"] = cdisp["GP %"].apply(lambda v: fmt_pct(v) if pd.notna(v) else "—")
+                st.dataframe(cdisp, use_container_width=True, hide_index=True,
+                             height=min(420, 38 + 35 * len(cdisp)))
+                st.download_button(
+                    f"⬇️ Download customer price review — {len(cust_parts)} customer"
+                    f"{'s' if len(cust_parts) != 1 else ''} (one sheet each)",
+                    data=customer_pricing.build_workbook(cust_parts, scope),
+                    file_name=(f"2027 Customer Price Review - "
+                               f"{cust_parts[0][0] if len(cust_parts) == 1 else f'{len(cust_parts)} customers'}"
+                               f" - {scope} ({CATEGORY_SCHEME}).xlsx").replace("/", "-"),
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    key="pr_cust_dl",
+                )
+                st.caption("Each customer's sheet lists the items below target first (price for target, increase "
+                           "needed and the 2-, 3- and 4-year plans), then a section underneath: **already achieving "
+                           "the GP target for these products for this customer**.")
         # ── Suppliers of the below-target items (for supplier letters) ──
         st.divider()
         st.markdown("#### 🏭 Who We Buy These Items From")
